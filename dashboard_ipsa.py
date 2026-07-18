@@ -222,6 +222,359 @@ def actualizar_excel_si_es_necesario():
         return f"No fue posible ejecutar la actualización automática: {error}"
 
 
+def calcular_metricas_comparacion(precios, tasa_libre_riesgo):
+    """Calcula las métricas históricas de una serie de precios ordenada."""
+    precios = precios.dropna().sort_index()
+    observaciones = len(precios)
+    if observaciones < 2:
+        return None
+
+    retornos = precios.pct_change(fill_method=None).dropna()
+    precio_inicial = precios.iloc[0]
+    ultimo_precio = precios.iloc[-1]
+    retorno_total = ultimo_precio / precio_inicial - 1
+    periodos = observaciones - 1
+    retorno_anualizado = (
+        (ultimo_precio / precio_inicial) ** (252 / periodos) - 1
+        if precio_inicial > 0 and ultimo_precio > 0
+        else float("nan")
+    )
+    volatilidad = retornos.std() * (252 ** 0.5)
+    sharpe = (
+        (retorno_anualizado - tasa_libre_riesgo) / volatilidad
+        if pd.notna(volatilidad) and volatilidad > 0
+        else float("nan")
+    )
+    drawdown = precios / precios.cummax() - 1
+
+    return {
+        "Precio inicial": precio_inicial,
+        "Último precio": ultimo_precio,
+        "Retorno total": retorno_total,
+        "Retorno anualizado": retorno_anualizado,
+        "Volatilidad anualizada": volatilidad,
+        "Sharpe Ratio": sharpe,
+        # Se expresa como magnitud positiva para facilitar el ranking.
+        "Drawdown máximo": abs(drawdown.min()),
+        "Mejor retorno diario": retornos.max(),
+        "Peor retorno diario": retornos.min(),
+        "Observaciones": observaciones,
+    }
+
+
+def figura_series(tabla, titulo_eje, formato_hover, formato_eje=None):
+    """Crea un gráfico de líneas para varias acciones sin repetir configuración."""
+    figura = go.Figure()
+    for ticker in tabla.columns:
+        figura.add_trace(
+            go.Scatter(
+                x=tabla.index,
+                y=tabla[ticker],
+                name=ticker,
+                mode="lines",
+                hovertemplate=(
+                    f"Ticker: {ticker}<br>Fecha: %{{x|%d-%m-%Y}}<br>"
+                    + formato_hover
+                    + "<extra></extra>"
+                ),
+            )
+        )
+    figura.update_layout(
+        template="plotly_white",
+        height=460,
+        hovermode="x unified",
+        margin=dict(l=20, r=20, t=20, b=20),
+        xaxis_title="Fecha",
+        yaxis_title=titulo_eje,
+        legend=dict(orientation="h", y=1.08),
+    )
+    if formato_eje:
+        figura.update_yaxes(tickformat=formato_eje)
+    return figura
+
+
+def mostrar_comparador(datos, tickers):
+    """Construye el módulo de comparación usando únicamente fechas comunes."""
+    st.sidebar.header("Filtros del comparador")
+    seleccion_inicial = tickers[: min(3, len(tickers))]
+    seleccionados = st.sidebar.multiselect(
+        "Acciones a comparar (entre 2 y 6)",
+        options=tickers,
+        default=seleccion_inicial,
+        max_selections=6,
+        key="comparador_tickers",
+    )
+    tasa_porcentaje = st.sidebar.number_input(
+        "Tasa libre de riesgo anual (%) — editable",
+        min_value=0.0,
+        max_value=100.0,
+        value=5.0,
+        step=0.25,
+        help=(
+            "Se utiliza una tasa anual simplificada únicamente para comparar "
+            "el Sharpe Ratio de las acciones seleccionadas."
+        ),
+        key="comparador_tasa_libre",
+    )
+    st.sidebar.caption(
+        "La tasa libre de riesgo es una simplificación editable para fines comparativos."
+    )
+
+    st.header("Comparador de acciones")
+    st.caption(
+        "Compara rendimiento y riesgo histórico en las mismas fechas bursátiles. "
+        "Estas métricas no constituyen recomendaciones de inversión."
+    )
+
+    if len(seleccionados) < 2:
+        st.error("Selecciona al menos dos acciones para realizar la comparación.")
+        return
+
+    columnas_necesarias = {"fecha", "ticker", "cierre"}
+    faltantes = columnas_necesarias.difference(datos.columns)
+    if faltantes:
+        st.error(
+            "No es posible comparar: faltan columnas necesarias en el Excel: "
+            + ", ".join(sorted(faltantes))
+        )
+        return
+
+    datos_seleccionados = datos[datos["ticker"].isin(seleccionados)].copy()
+    conteos = datos_seleccionados.groupby("ticker")["cierre"].count()
+    insuficientes = [ticker for ticker in seleccionados if conteos.get(ticker, 0) < 2]
+    if insuficientes:
+        st.error(
+            "No hay datos suficientes para: " + ", ".join(insuficientes)
+            + ". Selecciona otras acciones o actualiza el archivo."
+        )
+        return
+
+    # El pivote alinea cada acción por fecha; dropna conserva la intersección exacta.
+    precios_comunes_totales = datos_seleccionados.pivot_table(
+        index="fecha", columns="ticker", values="cierre", aggfunc="last"
+    ).reindex(columns=seleccionados).dropna(how="any")
+
+    if precios_comunes_totales.empty:
+        st.error("Las acciones seleccionadas no tienen fechas comunes disponibles.")
+        return
+
+    fecha_minima = precios_comunes_totales.index.min().date()
+    fecha_maxima = precios_comunes_totales.index.max().date()
+    fecha_inicial = st.sidebar.date_input(
+        "Fecha inicial de comparación",
+        value=fecha_minima,
+        min_value=fecha_minima,
+        max_value=fecha_maxima,
+        key="comparador_fecha_inicial",
+    )
+    fecha_final = st.sidebar.date_input(
+        "Fecha final de comparación",
+        value=fecha_maxima,
+        min_value=fecha_minima,
+        max_value=fecha_maxima,
+        key="comparador_fecha_final",
+    )
+
+    if fecha_inicial > fecha_final:
+        st.error("La fecha inicial debe ser anterior o igual a la fecha final.")
+        return
+
+    precios_comunes = precios_comunes_totales.loc[
+        pd.Timestamp(fecha_inicial):pd.Timestamp(fecha_final)
+    ].copy()
+    if precios_comunes.empty:
+        st.error("El rango seleccionado está vacío para las acciones elegidas.")
+        return
+    if len(precios_comunes) < 2:
+        st.error(
+            "El rango tiene menos de dos observaciones comunes. Amplía las fechas "
+            "para poder calcular retornos y riesgo."
+        )
+        return
+
+    tasa_libre_riesgo = tasa_porcentaje / 100
+    metricas = {}
+    for ticker in seleccionados:
+        resultado = calcular_metricas_comparacion(
+            precios_comunes[ticker], tasa_libre_riesgo
+        )
+        if resultado is None:
+            st.error(f"{ticker} no tiene datos suficientes en el rango seleccionado.")
+            return
+        metricas[ticker] = resultado
+
+    tabla_metricas = pd.DataFrame.from_dict(metricas, orient="index")
+    tabla_metricas.index.name = "Ticker"
+
+    sin_sharpe = tabla_metricas.index[
+        tabla_metricas["Sharpe Ratio"].isna()
+    ].tolist()
+    if sin_sharpe:
+        st.warning(
+            "No fue posible calcular el Sharpe Ratio por volatilidad cero o datos "
+            "insuficientes para: " + ", ".join(sin_sharpe)
+        )
+
+    # Todas las series parten exactamente en 100 en la primera fecha común.
+    base_100 = precios_comunes.divide(precios_comunes.iloc[0]).multiply(100)
+    retornos_diarios = precios_comunes.pct_change(fill_method=None).dropna(how="any")
+    retornos_acumulados = precios_comunes.divide(precios_comunes.iloc[0]).subtract(1)
+    drawdowns = precios_comunes.divide(precios_comunes.cummax()).subtract(1)
+
+    st.subheader("Resumen comparativo")
+    st.dataframe(
+        tabla_metricas.reset_index(),
+        width="stretch",
+        hide_index=True,
+        column_config={
+            "Precio inicial": st.column_config.NumberColumn(format="$ %.2f"),
+            "Último precio": st.column_config.NumberColumn(format="$ %.2f"),
+            "Retorno total": st.column_config.NumberColumn(format="percent"),
+            "Retorno anualizado": st.column_config.NumberColumn(format="percent"),
+            "Volatilidad anualizada": st.column_config.NumberColumn(format="percent"),
+            "Sharpe Ratio": st.column_config.NumberColumn(format="%.2f"),
+            "Drawdown máximo": st.column_config.NumberColumn(format="percent"),
+            "Mejor retorno diario": st.column_config.NumberColumn(format="percent"),
+            "Peor retorno diario": st.column_config.NumberColumn(format="percent"),
+            "Observaciones": st.column_config.NumberColumn(format="%d"),
+        },
+    )
+
+    st.subheader("Evolución comparada — Base 100")
+    st.caption(
+        "Todas las acciones comienzan en 100 en la primera fecha común. Un valor "
+        "de 120 representa un alza de 20%; un valor de 90, una caída de 10%."
+    )
+    st.plotly_chart(
+        figura_series(base_100, "Índice base 100", "Base 100: %{y:.2f}"),
+        width="stretch",
+    )
+
+    st.subheader("Retornos acumulados")
+    st.plotly_chart(
+        figura_series(
+            retornos_acumulados,
+            "Retorno acumulado",
+            "Retorno: %{y:.2%}",
+            ".0%",
+        ),
+        width="stretch",
+    )
+
+    columna_volatilidad, columna_drawdown = st.columns(2)
+    with columna_volatilidad:
+        st.subheader("Volatilidad anualizada")
+        figura_volatilidad = go.Figure(
+            go.Bar(
+                x=tabla_metricas.index,
+                y=tabla_metricas["Volatilidad anualizada"],
+                marker_color="#1565C0",
+                hovertemplate="Ticker: %{x}<br>Volatilidad: %{y:.2%}<extra></extra>",
+            )
+        )
+        figura_volatilidad.update_layout(
+            template="plotly_white", height=390,
+            margin=dict(l=20, r=20, t=20, b=20),
+            xaxis_title="Ticker", yaxis_title="Volatilidad anualizada",
+        )
+        figura_volatilidad.update_yaxes(tickformat=".0%")
+        st.plotly_chart(figura_volatilidad, width="stretch")
+
+    with columna_drawdown:
+        st.subheader("Drawdown comparado")
+        st.plotly_chart(
+            figura_series(drawdowns, "Drawdown", "Drawdown: %{y:.2%}", ".0%"),
+            width="stretch",
+        )
+
+    st.subheader("Matriz de correlaciones de retornos diarios")
+    if retornos_diarios.empty:
+        st.warning("No hay suficientes retornos diarios para calcular correlaciones.")
+    else:
+        correlaciones = retornos_diarios.corr().clip(-1, 1)
+        figura_correlacion = go.Figure(
+            go.Heatmap(
+                z=correlaciones.values,
+                x=correlaciones.columns,
+                y=correlaciones.index,
+                zmin=-1,
+                zmax=1,
+                colorscale="RdBu",
+                reversescale=True,
+                text=correlaciones.round(2).values,
+                texttemplate="%{text:.2f}",
+                hovertemplate=(
+                    "%{y} / %{x}<br>Correlación de retornos: %{z:.2f}<extra></extra>"
+                ),
+                colorbar=dict(title="Correlación"),
+            )
+        )
+        figura_correlacion.update_layout(
+            template="plotly_white", height=500,
+            margin=dict(l=20, r=20, t=20, b=20),
+        )
+        st.plotly_chart(figura_correlacion, width="stretch")
+        st.caption(
+            "Correlación cercana a 1: se mueven de forma similar · "
+            "Cercana a 0: existe poca relación · Cercana a -1: se mueven en "
+            "direcciones opuestas. La matriz utiliza retornos diarios, no precios."
+        )
+
+    st.subheader("Ranking del período")
+    st.caption(
+        "Resultados basados exclusivamente en métricas históricas del período "
+        "seleccionado; no constituyen recomendaciones de inversión."
+    )
+    mejor_retorno = tabla_metricas["Retorno total"].idxmax()
+    menor_volatilidad = tabla_metricas["Volatilidad anualizada"].idxmin()
+    menor_drawdown = tabla_metricas["Drawdown máximo"].idxmin()
+    ranking_columnas = st.columns(4)
+    ranking_columnas[0].metric(
+        "Mayor retorno", mejor_retorno,
+        f"{tabla_metricas.loc[mejor_retorno, 'Retorno total']:.2%}",
+    )
+    ranking_columnas[1].metric(
+        "Menor volatilidad", menor_volatilidad,
+        f"{tabla_metricas.loc[menor_volatilidad, 'Volatilidad anualizada']:.2%}",
+    )
+    if tabla_metricas["Sharpe Ratio"].notna().any():
+        mejor_sharpe = tabla_metricas["Sharpe Ratio"].idxmax()
+        ranking_columnas[2].metric(
+            "Mejor Sharpe Ratio", mejor_sharpe,
+            f"{tabla_metricas.loc[mejor_sharpe, 'Sharpe Ratio']:.2f}",
+        )
+    else:
+        ranking_columnas[2].metric("Mejor Sharpe Ratio", "No disponible")
+    ranking_columnas[3].metric(
+        "Menor drawdown máximo", menor_drawdown,
+        f"{tabla_metricas.loc[menor_drawdown, 'Drawdown máximo']:.2%}",
+    )
+
+    st.subheader("Descargas")
+    descarga_1, descarga_2 = st.columns(2)
+    with descarga_1:
+        st.download_button(
+            "⬇️ Descargar tabla comparativa en CSV",
+            tabla_metricas.reset_index().to_csv(index=False).encode("utf-8-sig"),
+            file_name=f"comparacion_ipsa_{fecha_inicial}_{fecha_final}.csv",
+            mime="text/csv",
+        )
+    with descarga_2:
+        base_descarga = base_100.reset_index().rename(columns={"fecha": "Fecha"})
+        st.download_button(
+            "⬇️ Descargar precios base 100 en CSV",
+            base_descarga.to_csv(index=False).encode("utf-8-sig"),
+            file_name=f"base_100_ipsa_{fecha_inicial}_{fecha_final}.csv",
+            mime="text/csv",
+        )
+
+    st.divider()
+    st.caption(
+        "Fuente: precios_ipsa.xlsx · Comparación realizada sobre fechas comunes. "
+        "Los resultados son informativos y no constituyen una recomendación de inversión."
+    )
+
+
 # -----------------------------------------------------------------------------
 # CARGA DEL EXCEL Y MANEJO DE ERRORES PRINCIPALES
 # -----------------------------------------------------------------------------
@@ -261,12 +614,25 @@ if datos.empty:
         "Comprueba que existan fechas, tickers y precios de cierre.",
     )
 
+# La navegación se decide después de cargar y validar los datos. La actualización
+# automática anterior se ejecuta de la misma forma para ambas secciones.
+st.sidebar.header("Navegación")
+seccion = st.sidebar.radio(
+    "Sección del dashboard",
+    ["Análisis individual", "Comparador de acciones"],
+    key="seccion_dashboard",
+)
+tickers = sorted(datos["ticker"].dropna().unique().tolist())
+
+if seccion == "Comparador de acciones":
+    mostrar_comparador(datos, tickers)
+    st.stop()
+
 
 # -----------------------------------------------------------------------------
 # MENÚ LATERAL
 # -----------------------------------------------------------------------------
 st.sidebar.header("Filtros del análisis")
-tickers = sorted(datos["ticker"].dropna().unique().tolist())
 ticker_seleccionado = st.sidebar.selectbox("Acción o ticker", tickers)
 
 historial_completo = datos[datos["ticker"] == ticker_seleccionado].copy()
