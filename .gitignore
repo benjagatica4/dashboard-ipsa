@@ -1,0 +1,23 @@
+# Archivos temporales de Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Entornos virtuales
+.venv/
+venv/
+env/
+
+# Configuración local y secretos de Streamlit
+.streamlit/secrets.toml
+.env
+*.env
+
+# Archivos del sistema y del editor
+.DS_Store
+.vscode/
+.idea/
+
+# Ejercicios personales que no forman parte del dashboard
+EJERCICIOS/
+
