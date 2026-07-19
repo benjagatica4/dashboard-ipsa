@@ -882,6 +882,405 @@ def mostrar_noticias(datos, tickers):
         mostrar_tarjeta_noticia(noticia)
 
 
+# Nombres alternativos usados por Yahoo para las principales cuentas financieras.
+CUENTAS = {
+    "ingresos": ["Total Revenue", "Operating Revenue", "Revenue"],
+    "costo_ventas": ["Cost Of Revenue", "Reconciled Cost Of Revenue"],
+    "utilidad_bruta": ["Gross Profit"],
+    "gastos_operacionales": ["Operating Expense", "Total Expenses"],
+    "utilidad_operacional": ["Operating Income", "Total Operating Income As Reported"],
+    "ebitda": ["EBITDA", "Normalized EBITDA"],
+    "ebit": ["EBIT"],
+    "gastos_financieros": ["Interest Expense", "Interest Expense Non Operating"],
+    "resultado_antes_impuestos": ["Pretax Income"],
+    "impuestos": ["Tax Provision"],
+    "utilidad_neta": ["Net Income", "Net Income Common Stockholders", "Net Income Including Noncontrolling Interests"],
+    "efectivo": ["Cash And Cash Equivalents", "Cash Cash Equivalents And Short Term Investments", "Cash Financial"],
+    "activos_corrientes": ["Current Assets"],
+    "activos": ["Total Assets"],
+    "pasivos_corrientes": ["Current Liabilities"],
+    "pasivos": ["Total Liabilities", "Total Liabilities Net Minority Interest"],
+    "deuda_corta": ["Current Debt", "Short Term Debt", "Current Debt And Capital Lease Obligation"],
+    "deuda_larga": ["Long Term Debt", "Long Term Debt And Capital Lease Obligation"],
+    "deuda_total": ["Total Debt"],
+    "patrimonio": ["Stockholders Equity", "Total Equity Gross Minority Interest", "Common Stock Equity"],
+    "capital_invertido": ["Invested Capital"],
+    "flujo_operacional": ["Operating Cash Flow", "Total Cash From Operating Activities", "Cash Flows From Used In Operating Activities Direct"],
+    "capex": ["Capital Expenditure", "Capital Expenditures"],
+    "flujo_inversion": ["Investing Cash Flow"],
+    "flujo_financiamiento": ["Financing Cash Flow"],
+    "flujo_libre": ["Free Cash Flow"],
+    "efectivo_final": ["End Cash Position"],
+    "emision_deuda": ["Issuance Of Debt", "Long Term Debt Issuance"],
+    "pago_deuda": ["Repayment Of Debt", "Long Term Debt Payments"],
+    "dividendos": ["Cash Dividends Paid", "Common Stock Dividend Paid"],
+}
+
+PRINCIPALES_RESULTADOS = [
+    ("Ingresos", "ingresos"), ("Costo de ventas", "costo_ventas"),
+    ("Utilidad bruta", "utilidad_bruta"), ("Gastos operacionales", "gastos_operacionales"),
+    ("Resultado operacional", "utilidad_operacional"), ("EBITDA", "ebitda"),
+    ("EBIT", "ebit"), ("Gastos financieros", "gastos_financieros"),
+    ("Resultado antes de impuestos", "resultado_antes_impuestos"),
+    ("Impuestos", "impuestos"), ("Utilidad neta", "utilidad_neta"),
+]
+PRINCIPALES_BALANCE = [
+    ("Efectivo", "efectivo"), ("Activos corrientes", "activos_corrientes"),
+    ("Activos totales", "activos"), ("Pasivos corrientes", "pasivos_corrientes"),
+    ("Pasivos totales", "pasivos"), ("Deuda de corto plazo", "deuda_corta"),
+    ("Deuda de largo plazo", "deuda_larga"), ("Deuda total", "deuda_total"),
+    ("Patrimonio", "patrimonio"), ("Capital invertido", "capital_invertido"),
+]
+PRINCIPALES_FLUJO = [
+    ("Flujo operacional", "flujo_operacional"), ("CapEx", "capex"),
+    ("Flujo de inversión", "flujo_inversion"), ("Flujo de financiamiento", "flujo_financiamiento"),
+    ("Flujo de caja libre", "flujo_libre"), ("Efectivo final", "efectivo_final"),
+    ("Emisión de deuda", "emision_deuda"), ("Pago de deuda", "pago_deuda"),
+    ("Dividendos pagados", "dividendos"),
+]
+
+
+def preparar_estado_financiero(tabla):
+    """Limpia un estado de Yahoo sin inventar datos ni mezclar períodos."""
+    if not isinstance(tabla, pd.DataFrame) or tabla.empty:
+        return pd.DataFrame()
+    tabla = tabla.copy()
+    tabla = tabla.loc[~tabla.index.duplicated(keep="first")]
+    columnas = pd.to_datetime(tabla.columns, errors="coerce")
+    validas = ~pd.isna(columnas)
+    tabla = tabla.loc[:, validas]
+    tabla.columns = columnas[validas]
+    tabla = tabla.loc[:, ~tabla.columns.duplicated(keep="first")]
+    tabla = tabla.reindex(sorted(tabla.columns, reverse=True), axis=1)
+    return tabla.apply(lambda serie: pd.to_numeric(serie, errors="coerce"))
+
+
+def buscar_cuenta(tabla, nombres):
+    """Devuelve una serie buscando varias denominaciones con o sin espacios."""
+    if tabla.empty:
+        return pd.Series(dtype="float64")
+    indice = {simplificar_texto(nombre): nombre for nombre in tabla.index}
+    for nombre in nombres:
+        real = indice.get(simplificar_texto(nombre))
+        if real is not None:
+            valores = tabla.loc[real]
+            if isinstance(valores, pd.DataFrame):
+                valores = valores.iloc[0]
+            return pd.to_numeric(valores, errors="coerce")
+    return pd.Series(index=tabla.columns, dtype="float64")
+
+
+def cuenta(tabla, clave):
+    return buscar_cuenta(tabla, CUENTAS[clave])
+
+
+def deuda_financiera(balance):
+    """Prioriza deuda total y luego suma deuda corriente y de largo plazo."""
+    total = cuenta(balance, "deuda_total")
+    if total.notna().any():
+        return total
+    corta, larga = cuenta(balance, "deuda_corta"), cuenta(balance, "deuda_larga")
+    return corta.add(larga, fill_value=0).where(corta.notna() | larga.notna())
+
+
+def flujo_caja_libre(flujo):
+    """Usa FCF de Yahoo o calcula flujo operacional + CapEx negativo."""
+    libre = cuenta(flujo, "flujo_libre")
+    if libre.notna().any():
+        return libre
+    operacional, capex = cuenta(flujo, "flujo_operacional"), cuenta(flujo, "capex")
+    return operacional.add(capex, fill_value=0).where(operacional.notna() & capex.notna())
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def consultar_estados_financieros(simbolo, frecuencia):
+    """Descarga estados e información de mercado y los conserva seis horas."""
+    instrumento = yf.Ticker(simbolo)
+    sufijo = "quarterly_" if frecuencia == "Trimestral" else ""
+    freq_api = "quarterly" if frecuencia == "Trimestral" else "yearly"
+    errores = []
+
+    def obtener(propiedad, metodo):
+        try:
+            tabla = getattr(instrumento, sufijo + propiedad)
+        except Exception as error:
+            errores.append(str(error))
+            tabla = pd.DataFrame()
+        if not isinstance(tabla, pd.DataFrame) or tabla.empty:
+            try:
+                tabla = getattr(instrumento, metodo)(freq=freq_api)
+            except Exception as error:
+                errores.append(str(error))
+                tabla = pd.DataFrame()
+        return preparar_estado_financiero(tabla)
+
+    resultados = obtener("income_stmt", "get_income_stmt")
+    balance = obtener("balance_sheet", "get_balance_sheet")
+    flujo = obtener("cashflow", "get_cashflow")
+    info = {}
+    try:
+        info = instrumento.get_info() or {}
+    except Exception as error:
+        errores.append(str(error))
+        try:
+            info = instrumento.info or {}
+        except Exception:
+            info = {}
+    try:
+        rapido = instrumento.fast_info
+        if not info.get("marketCap"):
+            info["marketCap"] = getattr(rapido, "market_cap", None)
+        if not info.get("currency"):
+            info["currency"] = getattr(rapido, "currency", None)
+    except Exception:
+        pass
+    return resultados, balance, flujo, info, pd.Timestamp.now(tz="America/Santiago"), errores
+
+
+def escalar_tabla(tabla, divisor):
+    return tabla / divisor if not tabla.empty else tabla
+
+
+def tabla_principales(tabla, definiciones, divisor, incluir_fcf=False):
+    """Arma una tabla traducida solo con cuentas realmente disponibles."""
+    filas = {}
+    for etiqueta, clave in definiciones:
+        serie = flujo_caja_libre(tabla) if incluir_fcf and clave == "flujo_libre" else cuenta(tabla, clave)
+        if serie.notna().any():
+            filas[etiqueta] = serie / divisor
+    return pd.DataFrame(filas).T
+
+
+def mostrar_tabla_financiera(tabla, divisor):
+    """Muestra períodos como columnas con formato numérico legible."""
+    if tabla.empty:
+        st.info("No hay datos disponibles para esta tabla.")
+        return
+    visible = escalar_tabla(tabla, divisor).copy()
+    visible.columns = [fecha.strftime("%d-%m-%Y") for fecha in visible.columns]
+    visible.index.name = "Concepto"
+    st.dataframe(visible.style.format("{:,.2f}", na_rep="N/D"), width="stretch")
+
+
+def grafico_financiero(series, divisor, titulo, unidad):
+    """Crea un gráfico solo si existe al menos una serie con datos."""
+    figura = go.Figure()
+    for etiqueta, serie in series:
+        serie = serie.dropna().sort_index()
+        if serie.empty:
+            continue
+        figura.add_trace(go.Bar(x=serie.index, y=serie / divisor, name=etiqueta))
+    if not figura.data:
+        return None
+    figura.update_layout(
+        title=titulo, template="plotly_white", barmode="group", height=410,
+        margin=dict(l=20, r=20, t=50, b=20), xaxis_title="Período", yaxis_title=unidad,
+        legend=dict(orientation="h", y=1.12), hovermode="x unified",
+    )
+    return figura
+
+
+def valor_reciente(serie, posicion=0):
+    valores = serie.dropna()
+    return valores.iloc[posicion] if len(valores) > posicion else float("nan")
+
+
+def division_segura(numerador, denominador, positivo_denominador=False):
+    if pd.isna(numerador) or pd.isna(denominador) or denominador == 0:
+        return float("nan")
+    if positivo_denominador and denominador <= 0:
+        return float("nan")
+    return numerador / denominador
+
+
+def calcular_ratios_financieros(resultados, balance, info):
+    """Calcula ratios con los períodos más recientes y documenta aproximaciones."""
+    neta, ingresos, ebitda = cuenta(resultados, "utilidad_neta"), cuenta(resultados, "ingresos"), cuenta(resultados, "ebitda")
+    patrimonio, activos = cuenta(balance, "patrimonio"), cuenta(balance, "activos")
+    deuda = deuda_financiera(balance)
+    actual_neta, actual_ingresos, actual_ebitda = map(valor_reciente, [neta, ingresos, ebitda])
+    actual_patrimonio, actual_activos = map(valor_reciente, [patrimonio, activos])
+    anterior_patrimonio, anterior_activos = valor_reciente(patrimonio, 1), valor_reciente(activos, 1)
+    aprox_roe, aprox_roa = pd.isna(anterior_patrimonio), pd.isna(anterior_activos)
+    prom_patrimonio = actual_patrimonio if aprox_roe else (actual_patrimonio + anterior_patrimonio) / 2
+    prom_activos = actual_activos if aprox_roa else (actual_activos + anterior_activos) / 2
+    market_cap, enterprise_value = info.get("marketCap"), info.get("enterpriseValue")
+    misma_moneda = not (
+        info.get("financialCurrency") and info.get("currency")
+        and info.get("financialCurrency") != info.get("currency")
+    )
+    pe_calculado = division_segura(market_cap, actual_neta, True) if misma_moneda and actual_neta > 0 else float("nan")
+    return {
+        "ROE": division_segura(actual_neta, prom_patrimonio),
+        "ROA": division_segura(actual_neta, prom_activos),
+        "Margen EBITDA": division_segura(actual_ebitda, actual_ingresos),
+        "Margen neto": division_segura(actual_neta, actual_ingresos),
+        "Deuda/Patrimonio": division_segura(valor_reciente(deuda), actual_patrimonio),
+        "EV/EBITDA": division_segura(enterprise_value, actual_ebitda, True) if misma_moneda and actual_ebitda > 0 else float("nan"),
+        "P/E calculado": pe_calculado,
+        "P/E Yahoo": pd.to_numeric(info.get("trailingPE"), errors="coerce"),
+        "aprox_roe": aprox_roe,
+        "aprox_roa": aprox_roa,
+        "monedas_compatibles": misma_moneda,
+    }
+
+
+def mostrar_estados_financieros(datos, tickers):
+    """Construye las seis pestañas del módulo de estados y ratios."""
+    empresas = datos[["ticker", "empresa"]].drop_duplicates("ticker").set_index("ticker")["empresa"].to_dict()
+    st.sidebar.header("Filtros financieros")
+    simbolo = st.sidebar.selectbox(
+        "Empresa o ticker", tickers,
+        format_func=lambda valor: f"{valor} — {empresas.get(valor, valor)}",
+        key="finanzas_ticker",
+    )
+    frecuencia = st.sidebar.selectbox("Frecuencia", ["Anual", "Trimestral"], key="finanzas_frecuencia")
+    unidades = {"Pesos": 1, "Miles": 1_000, "Millones": 1_000_000, "Miles de millones": 1_000_000_000}
+    unidad = st.sidebar.selectbox("Unidad de presentación", list(unidades), index=2, key="finanzas_unidad")
+    divisor = unidades[unidad]
+    if st.sidebar.button("🔄 Actualizar estados financieros", key="actualizar_finanzas"):
+        consultar_estados_financieros.clear()
+        st.rerun()
+
+    st.header("Estados financieros y ratios")
+    try:
+        with st.spinner("Consultando estados financieros..."):
+            resultados, balance, flujo, info, consulta, errores = consultar_estados_financieros(simbolo, frecuencia)
+    except Exception as error:
+        st.error(f"No fue posible consultar Yahoo Finance: {error}")
+        st.info("Los demás módulos del dashboard continúan disponibles desde la navegación lateral.")
+        return
+
+    if resultados.empty and balance.empty and flujo.empty:
+        st.warning("Yahoo Finance no entregó estados financieros para este ticker.")
+        return
+
+    moneda_financiera = info.get("financialCurrency") or "No identificada"
+    moneda_mercado = info.get("currency") or "No identificada"
+    periodos = max(len(resultados.columns), len(balance.columns), len(flujo.columns))
+    cab1, cab2, cab3, cab4 = st.columns(4)
+    cab1.metric("Empresa", empresas.get(simbolo, simbolo))
+    cab2.metric("Frecuencia", frecuencia)
+    cab3.metric("Moneda reportada", moneda_financiera)
+    cab4.metric("Períodos disponibles", periodos)
+    st.caption(f"Última consulta: {consulta:%d-%m-%Y %H:%M} (hora de Chile) · Unidad: {unidad}")
+    if errores and (resultados.empty or balance.empty or flujo.empty):
+        st.warning("Yahoo entregó información parcial; se muestran solamente los datos disponibles.")
+
+    es_financiera = (
+        "financial" in str(info.get("sector", "")).lower()
+        or "bank" in str(info.get("industry", "")).lower()
+        or any(texto in empresas.get(simbolo, "").lower() for texto in ["banco", "bank", "itaú", "itau"])
+    )
+    if es_financiera:
+        st.info("En bancos y compañías financieras, EBITDA, deuda financiera y EV/EBITDA pueden no ser métricas comparables con empresas no financieras.")
+
+    ratios = calcular_ratios_financieros(resultados, balance, info)
+    tabs = st.tabs(["Resumen", "Estado de Resultados", "Balance", "Flujo de Caja", "Ratios", "Datos originales"])
+
+    with tabs[0]:
+        st.subheader("Resumen del período más reciente")
+        resumen = [
+            ("Ingresos", cuenta(resultados, "ingresos"), moneda_financiera),
+            ("EBITDA", cuenta(resultados, "ebitda"), moneda_financiera),
+            ("Utilidad operacional", cuenta(resultados, "utilidad_operacional"), moneda_financiera),
+            ("Utilidad neta", cuenta(resultados, "utilidad_neta"), moneda_financiera),
+            ("Activos totales", cuenta(balance, "activos"), moneda_financiera),
+            ("Patrimonio", cuenta(balance, "patrimonio"), moneda_financiera),
+            ("Deuda financiera", deuda_financiera(balance), moneda_financiera),
+            ("Efectivo y equivalentes", cuenta(balance, "efectivo"), moneda_financiera),
+            ("Flujo operacional", cuenta(flujo, "flujo_operacional"), moneda_financiera),
+            ("CapEx", cuenta(flujo, "capex"), moneda_financiera),
+            ("Flujo de caja libre", flujo_caja_libre(flujo), moneda_financiera),
+        ]
+        columnas = st.columns(4)
+        for indice, (etiqueta, serie, moneda) in enumerate(resumen):
+            actual, anterior = valor_reciente(serie), valor_reciente(serie, 1)
+            texto = "No disponible" if pd.isna(actual) else f"{actual/divisor:,.2f} {moneda}"
+            variacion = division_segura(actual - anterior, abs(anterior))
+            delta = None if pd.isna(variacion) else f"{variacion:.2%} vs. período anterior"
+            columnas[indice % 4].metric(etiqueta, texto, delta)
+        for etiqueta, campo in [("Capitalización bursátil", "marketCap"), ("Enterprise value", "enterpriseValue")]:
+            valor = pd.to_numeric(info.get(campo), errors="coerce")
+            texto = "No disponible" if pd.isna(valor) else f"{valor/divisor:,.2f} {moneda_mercado}"
+            columnas[len(resumen) % 4].metric(etiqueta, texto)
+            resumen.append((etiqueta, pd.Series(dtype=float), moneda_mercado))
+        if moneda_financiera != "No identificada" and moneda_mercado != "No identificada" and moneda_financiera != moneda_mercado:
+            st.caption(f"Los estados están en {moneda_financiera} y los valores de mercado en {moneda_mercado}; no se realizó conversión de moneda.")
+
+    with tabs[1]:
+        modo = st.radio("Conceptos a mostrar", ["Principales cuentas", "Todos los conceptos disponibles"], horizontal=True, key="modo_resultados")
+        tabla = tabla_principales(resultados, PRINCIPALES_RESULTADOS, divisor) if modo == "Principales cuentas" else escalar_tabla(resultados, divisor)
+        mostrar_tabla_financiera(tabla * divisor, divisor)
+        figura = grafico_financiero([
+            ("Ingresos", cuenta(resultados, "ingresos")), ("EBITDA", cuenta(resultados, "ebitda")),
+            ("Utilidad operacional", cuenta(resultados, "utilidad_operacional")),
+            ("Utilidad neta", cuenta(resultados, "utilidad_neta")),
+        ], divisor, "Evolución de resultados", f"{unidad} de {moneda_financiera}")
+        if figura: st.plotly_chart(figura, width="stretch")
+
+    with tabs[2]:
+        modo = st.radio("Conceptos a mostrar", ["Principales cuentas", "Todos los conceptos disponibles"], horizontal=True, key="modo_balance")
+        tabla = tabla_principales(balance, PRINCIPALES_BALANCE, divisor) if modo == "Principales cuentas" else escalar_tabla(balance, divisor)
+        mostrar_tabla_financiera(tabla * divisor, divisor)
+        figura = grafico_financiero([
+            ("Activos", cuenta(balance, "activos")), ("Pasivos", cuenta(balance, "pasivos")),
+            ("Patrimonio", cuenta(balance, "patrimonio")), ("Deuda", deuda_financiera(balance)),
+            ("Efectivo", cuenta(balance, "efectivo")),
+        ], divisor, "Estructura financiera", f"{unidad} de {moneda_financiera}")
+        if figura: st.plotly_chart(figura, width="stretch")
+
+    with tabs[3]:
+        modo = st.radio("Conceptos a mostrar", ["Principales cuentas", "Todos los conceptos disponibles"], horizontal=True, key="modo_flujo")
+        tabla = tabla_principales(flujo, PRINCIPALES_FLUJO, divisor, True) if modo == "Principales cuentas" else escalar_tabla(flujo, divisor)
+        mostrar_tabla_financiera(tabla * divisor, divisor)
+        figura = grafico_financiero([
+            ("Flujo operacional", cuenta(flujo, "flujo_operacional")), ("CapEx", cuenta(flujo, "capex")),
+            ("Flujo de caja libre", flujo_caja_libre(flujo)),
+        ], divisor, "Flujos de caja", f"{unidad} de {moneda_financiera}")
+        if figura: st.plotly_chart(figura, width="stretch")
+
+    with tabs[4]:
+        st.subheader("Ratios del período más reciente")
+        explicaciones = {
+            "ROE": "Rentabilidad generada sobre el patrimonio.", "ROA": "Rentabilidad generada sobre los activos.",
+            "Margen EBITDA": "Rentabilidad operacional antes de depreciación y amortización.",
+            "Margen neto": "Porcentaje de los ingresos que termina como utilidad.",
+            "Deuda/Patrimonio": "Relación entre deuda financiera y patrimonio.",
+            "EV/EBITDA": "Valoración de la empresa respecto de su EBITDA.", "P/E": "Precio pagado por cada unidad de utilidad.",
+        }
+        claves = ["ROE", "ROA", "Margen EBITDA", "Margen neto", "Deuda/Patrimonio", "EV/EBITDA"]
+        columnas = st.columns(4)
+        for indice, clave in enumerate(claves):
+            valor = ratios[clave]
+            texto = "N/D" if pd.isna(valor) else (f"{valor:.2%}" if clave in ["ROE", "ROA", "Margen EBITDA", "Margen neto"] else f"{valor:.2f}x")
+            with columnas[indice % 4]:
+                st.metric(clave, texto); st.caption(explicaciones[clave])
+        pe_calc, pe_yahoo = ratios["P/E calculado"], ratios["P/E Yahoo"]
+        pe = pe_calc if pd.notna(pe_calc) else pe_yahoo
+        origen_pe = "Calculado" if pd.notna(pe_calc) else ("Yahoo trailingPE" if pd.notna(pe_yahoo) else "No disponible")
+        comparacion_pe = (
+            f" · Yahoo trailingPE: {pe_yahoo:.2f}x" if pd.notna(pe_yahoo) else ""
+        )
+        with columnas[len(claves) % 4]:
+            st.metric("P/E", "N/D" if pd.isna(pe) else f"{pe:.2f}x"); st.caption(f"{explicaciones['P/E']} Origen: {origen_pe}{comparacion_pe}.")
+        if ratios["aprox_roe"] or ratios["aprox_roa"]:
+            st.caption("Aproximación: al faltar un período anterior se utilizó el saldo más reciente para el promedio de activos o patrimonio.")
+        if not ratios["monedas_compatibles"]:
+            st.warning("EV/EBITDA y P/E calculado se muestran como N/D porque los estados y los datos de mercado están en monedas diferentes.")
+        st.warning("Los ratios dependen de la disponibilidad, clasificación y moneda de los datos entregados por Yahoo Finance. Deben validarse con los estados financieros oficiales antes de tomar decisiones de inversión.")
+
+    with tabs[5]:
+        for titulo, tabla, archivo in [
+            ("Estado de Resultados", resultados, "estado_resultados"), ("Balance", balance, "balance"),
+            ("Flujo de Caja", flujo, "flujo_caja"),
+        ]:
+            st.subheader(titulo); mostrar_tabla_financiera(tabla, 1)
+            st.download_button(f"⬇️ Descargar {titulo} en CSV", tabla.rename_axis("Concepto").reset_index().to_csv(index=False).encode("utf-8-sig"), f"{archivo}_{simbolo}_{frecuencia}.csv", "text/csv", key=f"descarga_{archivo}")
+        tabla_ratios = pd.DataFrame({"Ratio": ["ROE", "ROA", "Margen EBITDA", "Margen neto", "Deuda/Patrimonio", "EV/EBITDA", "P/E calculado", "P/E Yahoo"], "Valor": [ratios[k] for k in ["ROE", "ROA", "Margen EBITDA", "Margen neto", "Deuda/Patrimonio", "EV/EBITDA", "P/E calculado", "P/E Yahoo"]]})
+        st.download_button("⬇️ Descargar tabla de ratios en CSV", tabla_ratios.to_csv(index=False).encode("utf-8-sig"), f"ratios_{simbolo}_{frecuencia}.csv", "text/csv", key="descarga_ratios")
+
+
 # -----------------------------------------------------------------------------
 # CARGA DEL EXCEL Y MANEJO DE ERRORES PRINCIPALES
 # -----------------------------------------------------------------------------
@@ -926,7 +1325,7 @@ if datos.empty:
 st.sidebar.header("Navegación")
 seccion = st.sidebar.radio(
     "Sección del dashboard",
-    ["Análisis individual", "Comparador de acciones", "Noticias"],
+    ["Análisis individual", "Comparador de acciones", "Noticias", "Estados financieros"],
     key="seccion_dashboard",
 )
 tickers = sorted(datos["ticker"].dropna().unique().tolist())
@@ -936,6 +1335,9 @@ if seccion == "Comparador de acciones":
     st.stop()
 if seccion == "Noticias":
     mostrar_noticias(datos, tickers)
+    st.stop()
+if seccion == "Estados financieros":
+    mostrar_estados_financieros(datos, tickers)
     st.stop()
 
 
