@@ -5,14 +5,17 @@ Ejecución desde la terminal:
 """
 
 from pathlib import Path
+import html
 import os
 import subprocess
 import sys
 import unicodedata
+from urllib.parse import urlparse
 
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+import yfinance as yf
 
 
 # El Excel se busca siempre junto a este programa, aunque la terminal esté en otra carpeta.
@@ -575,6 +578,310 @@ def mostrar_comparador(datos, tickers):
     )
 
 
+def extraer_url(valor):
+    """Obtiene una URL desde un texto o desde los diccionarios usados por Yahoo."""
+    if isinstance(valor, str):
+        candidata = valor.strip()
+    elif isinstance(valor, dict):
+        candidata = str(
+            valor.get("url") or valor.get("originalUrl") or valor.get("link") or ""
+        ).strip()
+    else:
+        candidata = ""
+
+    if candidata:
+        esquema = urlparse(candidata).scheme.lower()
+        if esquema in {"http", "https"}:
+            return candidata
+    return ""
+
+
+def obtener_imagen_noticia(contenido):
+    """Busca una imagen en formatos nuevos y antiguos de yfinance."""
+    miniatura = contenido.get("thumbnail")
+    if not isinstance(miniatura, dict):
+        return ""
+
+    imagen = extraer_url(miniatura.get("originalUrl"))
+    if imagen:
+        return imagen
+
+    resoluciones = miniatura.get("resolutions", [])
+    if isinstance(resoluciones, list):
+        for resolucion in resoluciones:
+            imagen = extraer_url(resolucion)
+            if imagen:
+                return imagen
+    return ""
+
+
+def convertir_fecha_noticia(valor):
+    """Convierte fechas ISO o Unix; una fecha inválida se conserva como nula."""
+    if valor is None or valor == "":
+        return pd.NaT
+    try:
+        if isinstance(valor, (int, float)):
+            fecha = pd.to_datetime(valor, unit="s", utc=True, errors="coerce")
+        else:
+            fecha = pd.to_datetime(valor, utc=True, errors="coerce")
+        if pd.isna(fecha):
+            return pd.NaT
+        return fecha.tz_convert("America/Santiago")
+    except (TypeError, ValueError, OverflowError):
+        return pd.NaT
+
+
+def normalizar_noticia(noticia):
+    """Adapta una noticia de Ticker.news o Search.news a un formato común."""
+    if not isinstance(noticia, dict):
+        return None
+
+    contenido = noticia.get("content")
+    if not isinstance(contenido, dict):
+        contenido = noticia
+
+    proveedor = contenido.get("provider", {})
+    fuente = (
+        proveedor.get("displayName", "") if isinstance(proveedor, dict) else proveedor
+    )
+    fuente = str(fuente or contenido.get("publisher") or "Fuente no indicada").strip()
+    titular = str(contenido.get("title") or "").strip()
+    resumen = str(
+        contenido.get("summary") or contenido.get("description") or ""
+    ).strip()
+
+    enlace = ""
+    for campo in ("canonicalUrl", "clickThroughUrl", "link", "previewUrl"):
+        enlace = extraer_url(contenido.get(campo))
+        if enlace:
+            break
+
+    valor_fecha = (
+        contenido.get("pubDate")
+        or contenido.get("displayTime")
+        or contenido.get("providerPublishTime")
+    )
+
+    if not titular:
+        return None
+    return {
+        "titular": titular,
+        "fuente": fuente,
+        "fecha": convertir_fecha_noticia(valor_fecha),
+        "resumen": resumen,
+        "imagen": obtener_imagen_noticia(contenido),
+        "enlace": enlace,
+    }
+
+
+def quitar_noticias_duplicadas(noticias):
+    """Elimina noticias que repiten enlace o titular, conservando la primera."""
+    resultado = []
+    enlaces_vistos = set()
+    titulares_vistos = set()
+    for noticia in noticias:
+        enlace = noticia["enlace"].strip().lower()
+        titular = simplificar_texto(noticia["titular"])
+        if (enlace and enlace in enlaces_vistos) or titular in titulares_vistos:
+            continue
+        if enlace:
+            enlaces_vistos.add(enlace)
+        titulares_vistos.add(titular)
+        resultado.append(noticia)
+    return resultado
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def consultar_noticias(ticker, nombre_empresa):
+    """Consulta Yahoo, con Search como respaldo, y guarda el resultado 30 minutos."""
+    momento_consulta = pd.Timestamp.now(tz="America/Santiago")
+    errores = []
+    noticias_crudas = []
+    mecanismo = "Ticker.news"
+
+    try:
+        instrumento = yf.Ticker(ticker)
+        # Se consulta primero la propiedad solicitada. Si hay menos de 20, se
+        # intenta ampliar para permitir las cuatro cantidades del selector.
+        noticias_crudas = instrumento.news or []
+        if len(noticias_crudas) < 20:
+            ampliadas = instrumento.get_news(count=20) or []
+            if len(ampliadas) > len(noticias_crudas):
+                noticias_crudas = ampliadas
+    except Exception as error:
+        errores.append(f"Consulta por ticker: {error}")
+        noticias_crudas = []
+
+    if not noticias_crudas and hasattr(yf, "Search"):
+        mecanismo = "yfinance.Search"
+        try:
+            busqueda = yf.Search(
+                nombre_empresa,
+                news_count=20,
+                max_results=1,
+                timeout=20,
+                raise_errors=False,
+            )
+            noticias_crudas = getattr(busqueda, "news", []) or []
+        except Exception as error:
+            errores.append(f"Búsqueda por nombre: {error}")
+
+    normalizadas = []
+    for noticia in noticias_crudas:
+        try:
+            normalizada = normalizar_noticia(noticia)
+            if normalizada:
+                normalizadas.append(normalizada)
+        except Exception:
+            # Una noticia mal formada no impide mostrar las restantes.
+            continue
+
+    normalizadas = quitar_noticias_duplicadas(normalizadas)
+    normalizadas.sort(
+        key=lambda noticia: (
+            pd.notna(noticia["fecha"]),
+            noticia["fecha"] if pd.notna(noticia["fecha"]) else pd.Timestamp.min.tz_localize("UTC"),
+        ),
+        reverse=True,
+    )
+    return normalizadas, momento_consulta, mecanismo, errores
+
+
+def mostrar_tarjeta_noticia(noticia):
+    """Presenta una noticia sin asumir que tenga imagen, resumen o enlace."""
+    with st.container(border=True):
+        columna_imagen, columna_texto = st.columns([1, 3])
+        with columna_imagen:
+            if noticia["imagen"]:
+                try:
+                    st.image(noticia["imagen"], width="stretch")
+                except Exception:
+                    # Una imagen externa caída no debe romper la tarjeta.
+                    pass
+        with columna_texto:
+            st.markdown(f"#### {noticia['titular']}")
+            if pd.notna(noticia["fecha"]):
+                texto_fecha = noticia["fecha"].strftime("%d-%m-%Y · %H:%M")
+            else:
+                texto_fecha = "Fecha no disponible"
+            st.caption(f"{noticia['fuente']} · {texto_fecha} (hora de Chile)")
+            if noticia["resumen"]:
+                st.write(noticia["resumen"])
+            if noticia["enlace"]:
+                enlace_seguro = html.escape(noticia["enlace"], quote=True)
+                st.markdown(
+                    f'<a href="{enlace_seguro}" target="_blank" '
+                    'rel="noopener noreferrer">Leer noticia completa ↗</a>',
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.caption("La fuente no proporcionó un enlace a la noticia completa.")
+
+
+def mostrar_noticias(datos, tickers):
+    """Construye el módulo de noticias sin afectar precios ni otros módulos."""
+    empresas = (
+        datos[["ticker", "empresa"]]
+        .drop_duplicates("ticker")
+        .set_index("ticker")["empresa"]
+        .to_dict()
+    )
+
+    st.sidebar.header("Filtros de noticias")
+    ticker = st.sidebar.selectbox(
+        "Empresa o ticker",
+        tickers,
+        format_func=lambda valor: f"{valor} — {empresas.get(valor, valor)}",
+        key="noticias_ticker",
+    )
+    cantidad = st.sidebar.selectbox(
+        "Cantidad de noticias", [5, 10, 15, 20], index=1, key="noticias_cantidad"
+    )
+    periodo = st.sidebar.selectbox(
+        "Período de publicación",
+        ["Últimas 24 horas", "Últimos 7 días", "Últimos 30 días", "Todas las disponibles"],
+        index=3,
+        key="noticias_periodo",
+    )
+    palabras = st.sidebar.text_input(
+        "Palabras en el titular o resumen",
+        placeholder="Ej.: resultados, dividendos",
+        key="noticias_palabras",
+    )
+
+    nombre_empresa = empresas.get(ticker, ticker)
+    st.header("Noticias de empresas del IPSA")
+
+    if st.sidebar.button("🔄 Actualizar noticias", key="actualizar_noticias"):
+        # Solo se borra la caché de esta consulta; precios y Excel no se modifican.
+        consultar_noticias.clear()
+        st.rerun()
+
+    try:
+        with st.spinner("Consultando noticias recientes..."):
+            noticias, ultima_consulta, mecanismo, errores = consultar_noticias(
+                ticker, nombre_empresa
+            )
+    except Exception as error:
+        noticias = []
+        ultima_consulta = pd.Timestamp.now(tz="America/Santiago")
+        mecanismo = "Yahoo Finance"
+        errores = [str(error)]
+
+    ahora = pd.Timestamp.now(tz="America/Santiago")
+    limites = {
+        "Últimas 24 horas": ahora - pd.Timedelta(hours=24),
+        "Últimos 7 días": ahora - pd.Timedelta(days=7),
+        "Últimos 30 días": ahora - pd.Timedelta(days=30),
+    }
+    filtradas = noticias
+    if periodo in limites:
+        limite = limites[periodo]
+        filtradas = [
+            noticia for noticia in filtradas
+            if pd.notna(noticia["fecha"]) and noticia["fecha"] >= limite
+        ]
+
+    consulta_texto = simplificar_texto(palabras)
+    if consulta_texto:
+        filtradas = [
+            noticia for noticia in filtradas
+            if consulta_texto in simplificar_texto(
+                noticia["titular"] + " " + noticia["resumen"]
+            )
+        ]
+    filtradas = filtradas[:cantidad]
+
+    encabezado_1, encabezado_2, encabezado_3 = st.columns([2, 1, 1])
+    encabezado_1.metric("Empresa", nombre_empresa)
+    encabezado_2.metric("Ticker", ticker)
+    encabezado_3.metric("Noticias encontradas", len(filtradas))
+    st.caption(
+        f"Última consulta: {ultima_consulta:%d-%m-%Y %H:%M} (hora de Chile) · "
+        f"Fuente consultada: {mecanismo}"
+    )
+    st.info(
+        "Las noticias se obtienen desde fuentes externas y pueden presentar "
+        "retrasos o cobertura limitada."
+    )
+
+    if errores and not noticias:
+        st.warning(
+            "Yahoo Finance no pudo completar la consulta en este momento. "
+            "Puedes reintentar con el botón Actualizar noticias."
+        )
+
+    if not filtradas:
+        if noticias:
+            st.warning("No hay noticias que coincidan con los filtros seleccionados.")
+        else:
+            st.warning("No se encontraron noticias recientes para esta empresa.")
+        return
+
+    for noticia in filtradas:
+        mostrar_tarjeta_noticia(noticia)
+
+
 # -----------------------------------------------------------------------------
 # CARGA DEL EXCEL Y MANEJO DE ERRORES PRINCIPALES
 # -----------------------------------------------------------------------------
@@ -619,13 +926,16 @@ if datos.empty:
 st.sidebar.header("Navegación")
 seccion = st.sidebar.radio(
     "Sección del dashboard",
-    ["Análisis individual", "Comparador de acciones"],
+    ["Análisis individual", "Comparador de acciones", "Noticias"],
     key="seccion_dashboard",
 )
 tickers = sorted(datos["ticker"].dropna().unique().tolist())
 
 if seccion == "Comparador de acciones":
     mostrar_comparador(datos, tickers)
+    st.stop()
+if seccion == "Noticias":
+    mostrar_noticias(datos, tickers)
     st.stop()
 
 
