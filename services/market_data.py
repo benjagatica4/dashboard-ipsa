@@ -145,4 +145,3 @@ def obtener_precios(mercado, tickers, fecha_inicio, fecha_fin, datos_ipsa=None, 
         inicio, fin = pd.Timestamp(fecha_inicio), pd.Timestamp(fecha_fin)
         return datos[datos["fecha"].between(inicio, fin)], []
     return descargar_precios_yahoo(tickers, fecha_inicio, fecha_fin, forzar)
-

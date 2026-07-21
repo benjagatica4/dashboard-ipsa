@@ -19,4 +19,3 @@ MERCADOS = {
         "fuente_precios": "Yahoo Finance bajo demanda",
     },
 }
-
