@@ -17,6 +17,14 @@ import plotly.graph_objects as go
 import streamlit as st
 import yfinance as yf
 
+from config.markets import MERCADOS, MERCADO_IPSA, MERCADO_SP500
+from services.market_data import (
+    descargar_precios_yahoo,
+    obtener_precios,
+    obtener_universo,
+    obtener_universo_sp500,
+)
+
 
 # El Excel se busca siempre junto a este programa, aunque la terminal esté en otra carpeta.
 CARPETA_PROYECTO = Path(__file__).resolve().parent
@@ -26,7 +34,7 @@ HOJA_PRECIOS = "Precios"
 
 
 st.set_page_config(
-    page_title="Dashboard S&P IPSA",
+    page_title="Investment Dashboard",
     page_icon="📈",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -115,9 +123,9 @@ def cargar_datos(ruta, fecha_modificacion):
     return datos.sort_values(["ticker", "fecha"]).reset_index(drop=True)
 
 
-def formato_precio(valor):
+def formato_precio(valor, moneda=""):
     """Muestra precios con separadores fáciles de leer."""
-    return f"$ {valor:,.2f}"
+    return f"$ {valor:,.2f}" + (f" {moneda}" if moneda else "")
 
 
 def mostrar_error_y_detener(titulo, detalle):
@@ -165,7 +173,7 @@ def ultima_fecha_del_excel(ruta):
     return fechas.max().normalize() if not fechas.empty else None
 
 
-def actualizar_excel_si_es_necesario():
+def actualizar_excel_si_es_necesario(forzar=False):
     """Ejecuta el descargador si el Excel no llega a la última sesión esperada."""
     fecha_esperada = ultima_fecha_bursatil_esperada()
     fecha_excel = None
@@ -178,7 +186,7 @@ def actualizar_excel_si_es_necesario():
             # archivo está dañado o no tiene la estructura requerida.
             fecha_excel = None
 
-    if fecha_excel is not None and fecha_excel >= fecha_esperada:
+    if not forzar and fecha_excel is not None and fecha_excel >= fecha_esperada:
         return None
 
     if not RUTA_DESCARGADOR.exists():
@@ -296,7 +304,7 @@ def figura_series(tabla, titulo_eje, formato_hover, formato_eje=None):
     return figura
 
 
-def mostrar_comparador(datos, tickers):
+def mostrar_comparador(datos, tickers, mercado, universo):
     """Construye el módulo de comparación usando únicamente fechas comunes."""
     st.sidebar.header("Filtros del comparador")
     seleccion_inicial = tickers[: min(3, len(tickers))]
@@ -328,41 +336,18 @@ def mostrar_comparador(datos, tickers):
         "Compara rendimiento y riesgo histórico en las mismas fechas bursátiles. "
         "Estas métricas no constituyen recomendaciones de inversión."
     )
+    st.info("En esta versión, la comparación se realiza entre acciones del mismo mercado.")
 
     if len(seleccionados) < 2:
         st.error("Selecciona al menos dos acciones para realizar la comparación.")
         return
 
-    columnas_necesarias = {"fecha", "ticker", "cierre"}
-    faltantes = columnas_necesarias.difference(datos.columns)
-    if faltantes:
-        st.error(
-            "No es posible comparar: faltan columnas necesarias en el Excel: "
-            + ", ".join(sorted(faltantes))
-        )
-        return
-
-    datos_seleccionados = datos[datos["ticker"].isin(seleccionados)].copy()
-    conteos = datos_seleccionados.groupby("ticker")["cierre"].count()
-    insuficientes = [ticker for ticker in seleccionados if conteos.get(ticker, 0) < 2]
-    if insuficientes:
-        st.error(
-            "No hay datos suficientes para: " + ", ".join(insuficientes)
-            + ". Selecciona otras acciones o actualiza el archivo."
-        )
-        return
-
-    # El pivote alinea cada acción por fecha; dropna conserva la intersección exacta.
-    precios_comunes_totales = datos_seleccionados.pivot_table(
-        index="fecha", columns="ticker", values="cierre", aggfunc="last"
-    ).reindex(columns=seleccionados).dropna(how="any")
-
-    if precios_comunes_totales.empty:
-        st.error("Las acciones seleccionadas no tienen fechas comunes disponibles.")
-        return
-
-    fecha_minima = precios_comunes_totales.index.min().date()
-    fecha_maxima = precios_comunes_totales.index.max().date()
+    if mercado == MERCADO_IPSA:
+        fecha_minima = datos["fecha"].min().date()
+        fecha_maxima = datos["fecha"].max().date()
+    else:
+        fecha_maxima = pd.Timestamp.today().date()
+        fecha_minima = (pd.Timestamp.today() - pd.DateOffset(years=5)).date()
     fecha_inicial = st.sidebar.date_input(
         "Fecha inicial de comparación",
         value=fecha_minima,
@@ -382,9 +367,41 @@ def mostrar_comparador(datos, tickers):
         st.error("La fecha inicial debe ser anterior o igual a la fecha final.")
         return
 
-    precios_comunes = precios_comunes_totales.loc[
-        pd.Timestamp(fecha_inicial):pd.Timestamp(fecha_final)
-    ].copy()
+    incluir_benchmark = False
+    tickers_consulta = list(seleccionados)
+    if mercado == MERCADO_SP500:
+        incluir_benchmark = st.sidebar.checkbox(
+            "Comparar también con el índice S&P 500 (^GSPC)", value=False,
+            help="^GSPC representa el índice S&P 500; no es una acción ni un ETF.",
+        )
+        if incluir_benchmark:
+            tickers_consulta.append("^GSPC")
+
+    if st.sidebar.button("🔄 Actualizar precios", key="actualizar_precios_comparador"):
+        if mercado == MERCADO_IPSA:
+            with st.spinner("Actualizando precios del IPSA..."):
+                st.session_state["aviso_actualizacion"] = actualizar_excel_si_es_necesario(forzar=True)
+                cargar_datos.clear()
+            st.rerun()
+        st.session_state["nonce_precios_comparador"] = st.session_state.get("nonce_precios_comparador", 0) + 1
+    nonce = st.session_state.get("nonce_precios_comparador", 0)
+    with st.spinner("Descargando precios necesarios para la comparación..."):
+        datos_seleccionados, fallidos = obtener_precios(
+            mercado, tickers_consulta, fecha_inicial, fecha_final, datos, nonce
+        )
+    if fallidos:
+        st.warning("No se obtuvieron datos para: " + ", ".join(fallidos))
+    if datos_seleccionados.empty:
+        st.error("No se obtuvieron precios para la selección y el rango indicados.")
+        return
+
+    columnas_panel = tickers_consulta if incluir_benchmark else seleccionados
+    precios_comunes = datos_seleccionados.pivot_table(
+        index="fecha", columns="ticker", values="cierre", aggfunc="last"
+    ).reindex(columns=columnas_panel).dropna(how="any")
+    if precios_comunes.empty:
+        st.error("Las acciones seleccionadas no tienen fechas comunes disponibles.")
+        return
     if precios_comunes.empty:
         st.error("El rango seleccionado está vacío para las acciones elegidas.")
         return
@@ -397,7 +414,7 @@ def mostrar_comparador(datos, tickers):
 
     tasa_libre_riesgo = tasa_porcentaje / 100
     metricas = {}
-    for ticker in seleccionados:
+    for ticker in precios_comunes.columns:
         resultado = calcular_metricas_comparacion(
             precios_comunes[ticker], tasa_libre_riesgo
         )
@@ -559,7 +576,7 @@ def mostrar_comparador(datos, tickers):
         st.download_button(
             "⬇️ Descargar tabla comparativa en CSV",
             tabla_metricas.reset_index().to_csv(index=False).encode("utf-8-sig"),
-            file_name=f"comparacion_ipsa_{fecha_inicial}_{fecha_final}.csv",
+            file_name=f"comparacion_{MERCADOS[mercado]['codigo'].lower()}_{fecha_inicial}_{fecha_final}.csv",
             mime="text/csv",
         )
     with descarga_2:
@@ -567,13 +584,13 @@ def mostrar_comparador(datos, tickers):
         st.download_button(
             "⬇️ Descargar precios base 100 en CSV",
             base_descarga.to_csv(index=False).encode("utf-8-sig"),
-            file_name=f"base_100_ipsa_{fecha_inicial}_{fecha_final}.csv",
+            file_name=f"base_100_{MERCADOS[mercado]['codigo'].lower()}_{fecha_inicial}_{fecha_final}.csv",
             mime="text/csv",
         )
 
     st.divider()
     st.caption(
-        "Fuente: precios_ipsa.xlsx · Comparación realizada sobre fechas comunes. "
+        f"Fuente: {MERCADOS[mercado]['fuente_precios']} · Comparación realizada sobre fechas comunes. "
         "Los resultados son informativos y no constituyen una recomendación de inversión."
     )
 
@@ -778,7 +795,7 @@ def mostrar_tarjeta_noticia(noticia):
                 st.caption("La fuente no proporcionó un enlace a la noticia completa.")
 
 
-def mostrar_noticias(datos, tickers):
+def mostrar_noticias(datos, tickers, mercado=MERCADO_IPSA):
     """Construye el módulo de noticias sin afectar precios ni otros módulos."""
     empresas = (
         datos[["ticker", "empresa"]]
@@ -810,7 +827,7 @@ def mostrar_noticias(datos, tickers):
     )
 
     nombre_empresa = empresas.get(ticker, ticker)
-    st.header("Noticias de empresas del IPSA")
+    st.header(f"Noticias de empresas — {mercado}")
 
     if st.sidebar.button("🔄 Actualizar noticias", key="actualizar_noticias"):
         # Solo se borra la caché de esta consulta; precios y Excel no se modifican.
@@ -1282,62 +1299,81 @@ def mostrar_estados_financieros(datos, tickers):
 
 
 # -----------------------------------------------------------------------------
-# CARGA DEL EXCEL Y MANEJO DE ERRORES PRINCIPALES
+# MERCADO, NAVEGACIÓN Y CARGA DEL UNIVERSO
 # -----------------------------------------------------------------------------
-if "actualizacion_comprobada" not in st.session_state:
-    with st.spinner("Comprobando si existen precios más recientes..."):
-        st.session_state["aviso_actualizacion"] = actualizar_excel_si_es_necesario()
-    st.session_state["actualizacion_comprobada"] = True
-
-st.title("📈 Dashboard de acciones del S&P IPSA")
-st.caption("Análisis interactivo de precios históricos de la Bolsa de Santiago")
-
-if st.session_state.get("aviso_actualizacion"):
-    st.warning(
-        st.session_state["aviso_actualizacion"]
-        + " El dashboard continuará con la última información disponible."
-    )
-
-if not RUTA_EXCEL.exists():
-    mostrar_error_y_detener(
-        "No se encontró el archivo precios_ipsa.xlsx.",
-        f"Guarda el Excel en esta carpeta y vuelve a cargar la página: {CARPETA_PROYECTO}",
-    )
-
-try:
-    datos = cargar_datos(str(RUTA_EXCEL), RUTA_EXCEL.stat().st_mtime)
-except ValueError as error:
-    mostrar_error_y_detener("La estructura del Excel no es válida.", str(error))
-except Exception as error:
-    texto = str(error)
-    if "Worksheet named" in texto:
-        texto = f"El Excel no contiene una hoja llamada '{HOJA_PRECIOS}'."
-    mostrar_error_y_detener("No fue posible leer precios_ipsa.xlsx.", texto)
-
-if datos.empty:
-    mostrar_error_y_detener(
-        "La hoja Precios no contiene registros utilizables.",
-        "Comprueba que existan fechas, tickers y precios de cierre.",
-    )
-
-# La navegación se decide después de cargar y validar los datos. La actualización
-# automática anterior se ejecuta de la misma forma para ambas secciones.
+st.sidebar.header("Mercado")
+mercado = st.sidebar.selectbox("Mercado", list(MERCADOS), key="mercado_seleccionado")
 st.sidebar.header("Navegación")
 seccion = st.sidebar.radio(
     "Sección del dashboard",
     ["Análisis individual", "Comparador de acciones", "Noticias", "Estados financieros"],
     key="seccion_dashboard",
 )
-tickers = sorted(datos["ticker"].dropna().unique().tolist())
+
+st.title("📈 Investment Dashboard")
+st.caption(f"Mercado seleccionado: {mercado}")
+
+if mercado == MERCADO_IPSA:
+    if "actualizacion_comprobada" not in st.session_state:
+        with st.spinner("Comprobando si existen precios más recientes del IPSA..."):
+            st.session_state["aviso_actualizacion"] = actualizar_excel_si_es_necesario()
+        st.session_state["actualizacion_comprobada"] = True
+    if st.session_state.get("aviso_actualizacion"):
+        st.warning(st.session_state["aviso_actualizacion"] + " Se usarán los últimos datos disponibles.")
+    if not RUTA_EXCEL.exists():
+        mostrar_error_y_detener("No se encontró precios_ipsa.xlsx.", "El mercado S&P 500 sigue disponible desde el selector lateral.")
+    try:
+        datos = cargar_datos(str(RUTA_EXCEL), RUTA_EXCEL.stat().st_mtime)
+        universo, aviso_universo = obtener_universo(mercado, str(RUTA_EXCEL))
+    except Exception as error:
+        mostrar_error_y_detener("No fue posible cargar los datos del IPSA.", str(error))
+else:
+    nonce_universo = st.session_state.get("nonce_universo_sp500", 0)
+    if st.sidebar.button("🔄 Actualizar composición del índice", key="actualizar_composicion"):
+        obtener_universo_sp500.clear()
+        st.session_state["nonce_universo_sp500"] = nonce_universo + 1
+        st.rerun()
+    with st.spinner("Cargando la composición vigente del S&P 500..."):
+        universo, aviso_universo = obtener_universo(mercado, forzar=nonce_universo)
+    datos = pd.DataFrame(columns=["fecha", "ticker", "cierre", "empresa", "volumen"])
+
+if aviso_universo:
+    st.warning(aviso_universo)
+fecha_composicion = universo["fecha_composicion"].iloc[0] if not universo.empty else "No identificada"
+st.sidebar.caption(f"Composición actualizada: {fecha_composicion} · {len(universo)} acciones")
+
+universo_filtrado = universo.copy()
+if mercado == MERCADO_SP500:
+    st.sidebar.header("Filtros del S&P 500")
+    sectores = ["Todos los sectores"] + sorted(universo["sector"].dropna().unique().tolist())
+    sector = st.sidebar.selectbox("Sector", sectores, key="filtro_sector")
+    if sector != "Todos los sectores":
+        universo_filtrado = universo_filtrado[universo_filtrado["sector"] == sector]
+    industrias = ["Todas las industrias"] + sorted(universo_filtrado["industria"].dropna().unique().tolist())
+    industria = st.sidebar.selectbox("Industria", industrias, key="filtro_industria")
+    if industria != "Todas las industrias":
+        universo_filtrado = universo_filtrado[universo_filtrado["industria"] == industria]
+    busqueda = st.sidebar.text_input("Buscar por empresa o ticker", key="filtro_busqueda").strip()
+    if busqueda:
+        mascara = universo_filtrado["empresa"].str.contains(busqueda, case=False, na=False) | universo_filtrado["ticker"].str.contains(busqueda, case=False, na=False)
+        universo_filtrado = universo_filtrado[mascara]
+
+tickers = sorted(universo_filtrado["ticker"].dropna().unique().tolist())
+if not tickers:
+    st.warning("Los filtros no dejaron empresas disponibles. Ajusta sector, industria o búsqueda.")
+    st.stop()
+
+# Los módulos reciben el mismo universo, independientemente del origen de precios.
+datos_catalogo = universo_filtrado[["ticker", "empresa", "sector", "industria", "mercado", "moneda"]].copy()
 
 if seccion == "Comparador de acciones":
-    mostrar_comparador(datos, tickers)
+    mostrar_comparador(datos, tickers, mercado, universo_filtrado)
     st.stop()
 if seccion == "Noticias":
-    mostrar_noticias(datos, tickers)
+    mostrar_noticias(datos_catalogo, tickers, mercado)
     st.stop()
 if seccion == "Estados financieros":
-    mostrar_estados_financieros(datos, tickers)
+    mostrar_estados_financieros(datos_catalogo, tickers)
     st.stop()
 
 
@@ -1345,11 +1381,14 @@ if seccion == "Estados financieros":
 # MENÚ LATERAL
 # -----------------------------------------------------------------------------
 st.sidebar.header("Filtros del análisis")
-ticker_seleccionado = st.sidebar.selectbox("Acción o ticker", tickers)
-
-historial_completo = datos[datos["ticker"] == ticker_seleccionado].copy()
-fecha_minima = historial_completo["fecha"].min().date()
-fecha_maxima = historial_completo["fecha"].max().date()
+ticker_seleccionado = st.sidebar.selectbox("Acción seleccionada", tickers)
+metadata = universo_filtrado[universo_filtrado["ticker"] == ticker_seleccionado].iloc[0]
+if mercado == MERCADO_IPSA:
+    fecha_minima = datos[datos["ticker"] == ticker_seleccionado]["fecha"].min().date()
+    fecha_maxima = datos[datos["ticker"] == ticker_seleccionado]["fecha"].max().date()
+else:
+    fecha_maxima = pd.Timestamp.today().date()
+    fecha_minima = (pd.Timestamp.today() - pd.DateOffset(years=5)).date()
 
 fecha_inicial = st.sidebar.date_input(
     "Fecha inicial", value=fecha_minima, min_value=fecha_minima, max_value=fecha_maxima
@@ -1373,6 +1412,30 @@ if fecha_inicial > fecha_final:
 if media_corta >= media_larga:
     st.sidebar.warning("Normalmente la media corta debe ser menor que la media larga.")
 
+if st.sidebar.button("🔄 Actualizar precios", key="actualizar_precios_individual"):
+    if mercado == MERCADO_IPSA:
+        with st.spinner("Actualizando precios del IPSA..."):
+            st.session_state["aviso_actualizacion"] = actualizar_excel_si_es_necesario(forzar=True)
+            cargar_datos.clear()
+        st.rerun()
+    st.session_state["nonce_precios_individual"] = st.session_state.get("nonce_precios_individual", 0) + 1
+nonce_precios = st.session_state.get("nonce_precios_individual", 0)
+
+# Para S&P 500 se solicita solo la acción elegida. Se agrega historial previo
+# suficiente para que las medias móviles no comiencen artificialmente vacías.
+inicio_descarga = pd.Timestamp(fecha_inicial) - pd.Timedelta(days=int(media_larga) * 2)
+inicio_descarga = max(inicio_descarga, pd.Timestamp(fecha_minima)).date()
+with st.spinner(f"Cargando precios de {ticker_seleccionado}..."):
+    historial_completo, fallidos = obtener_precios(
+        mercado, [ticker_seleccionado], inicio_descarga, fecha_final, datos, nonce_precios
+    )
+if historial_completo.empty:
+    mostrar_error_y_detener(
+        f"No se obtuvieron precios para {ticker_seleccionado}.",
+        "Yahoo Finance puede estar limitando temporalmente las consultas. Intenta actualizar nuevamente.",
+    )
+historial_completo["empresa"] = metadata["empresa"]
+
 # Las medias usan el historial anterior al filtro para no perder información útil.
 historial_completo["media_corta"] = historial_completo["cierre"].rolling(
     int(media_corta), min_periods=int(media_corta)
@@ -1393,14 +1456,15 @@ if filtrados.empty:
         "Prueba ampliando las fechas desde el menú lateral.",
     )
 
-# Comparación opcional: solo se activa si el Excel contiene una serie del índice.
-posibles_indices = {"^IPSA", "IPSA", "SP-IPSA.SN"}
-indices_disponibles = [ticker for ticker in tickers if ticker.upper() in posibles_indices]
-comparar_ipsa = st.sidebar.checkbox(
-    "Comparar con el IPSA", value=False, disabled=not bool(indices_disponibles)
+# Benchmark opcional. Para Estados Unidos se usa el índice ^GSPC explícitamente.
+benchmark = MERCADOS[mercado]["benchmark"]
+comparar_indice = st.sidebar.checkbox(
+    f"Comparar con {'S&P 500 (^GSPC)' if mercado == MERCADO_SP500 else 'IPSA'}",
+    value=False,
+    disabled=mercado == MERCADO_IPSA,
 )
-if not indices_disponibles:
-    st.sidebar.info("La comparación con el IPSA todavía no está disponible en el Excel.")
+if mercado == MERCADO_IPSA:
+    st.sidebar.info("La comparación con el IPSA estará disponible cuando el Excel incluya la serie del índice.")
 
 
 # -----------------------------------------------------------------------------
@@ -1417,15 +1481,20 @@ retorno_periodo = ultimo_precio / primer_precio - 1 if primer_precio else float(
 volatilidad = filtrados["retorno_diario"].std() * (252 ** 0.5)
 volumen_promedio = filtrados["volumen"].mean() if "volumen" in filtrados else float("nan")
 nombre_empresa = filtrados["empresa"].iloc[-1]
+moneda_precio = metadata.get("moneda", MERCADOS[mercado]["moneda"])
 
 st.subheader(nombre_empresa)
-st.caption(f"Ticker: {ticker_seleccionado} · Datos hasta {filtrados['fecha'].max():%d-%m-%Y}")
+st.caption(
+    f"Ticker: {ticker_seleccionado} · Mercado: {mercado} · Moneda: {moneda_precio} · "
+    f"Sector: {metadata.get('sector', 'No disponible')} · Industria: {metadata.get('industria', 'No disponible')} · "
+    f"Última fecha: {filtrados['fecha'].max():%d-%m-%Y}"
+)
 
 fila1 = st.columns(4)
-fila1[0].metric("Último precio", formato_precio(ultimo_precio))
+fila1[0].metric("Último precio", formato_precio(ultimo_precio, moneda_precio))
 fila1[1].metric("Retorno del período", f"{retorno_periodo:.2%}")
-fila1[2].metric("Máximo del período", formato_precio(filtrados["cierre"].max()))
-fila1[3].metric("Mínimo del período", formato_precio(filtrados["cierre"].min()))
+fila1[2].metric("Máximo del período", formato_precio(filtrados["cierre"].max(), moneda_precio))
+fila1[3].metric("Mínimo del período", formato_precio(filtrados["cierre"].min(), moneda_precio))
 
 fila2 = st.columns(4)
 fila2[0].metric("Volatilidad anualizada", f"{volatilidad:.2%}" if pd.notna(volatilidad) else "N/D")
@@ -1469,9 +1538,11 @@ figura_precio.add_trace(
     )
 )
 
-if comparar_ipsa and indices_disponibles:
-    indice = datos[datos["ticker"] == indices_disponibles[0]].copy()
-    indice = indice[indice["fecha"].between(inicio, fin)]
+if comparar_indice and mercado == MERCADO_SP500:
+    with st.spinner("Cargando benchmark S&P 500 (^GSPC)..."):
+        indice, _ = descargar_precios_yahoo(
+            (benchmark,), str(fecha_inicial), str(fecha_final), nonce_precios
+        )
     if not indice.empty:
         indice["base_100"] = indice["cierre"] / indice["cierre"].iloc[0] * 100
         accion_base_100 = filtrados["cierre"] / filtrados["cierre"].iloc[0] * 100
@@ -1483,7 +1554,7 @@ if comparar_ipsa and indices_disponibles:
         )
         figura_precio.add_trace(
             go.Scatter(
-                x=indice["fecha"], y=indice["base_100"], name="IPSA (base 100)",
+                x=indice["fecha"], y=indice["base_100"], name="S&P 500 ^GSPC (base 100)",
                 visible="legendonly", line=dict(color="#455A64", dash="dot"),
             )
         )
@@ -1504,7 +1575,7 @@ figura_precio.update_layout(
         ),
         rangeslider=dict(visible=True),
     ),
-    yaxis_title="Precio (CLP)",
+    yaxis_title=f"Precio ({moneda_precio})",
 )
 st.plotly_chart(figura_precio, width="stretch")
 
@@ -1601,6 +1672,6 @@ st.download_button(
 
 st.divider()
 st.caption(
-    "Fuente: precios_ipsa.xlsx · Los cálculos son informativos y no constituyen "
-    "una recomendación de inversión."
+    f"Fuente: {MERCADOS[mercado]['fuente_precios']} · Los datos provienen de fuentes externas "
+    "y deben validarse antes de tomar decisiones de inversión."
 )
